@@ -173,29 +173,23 @@ classdef paccode
         end
 
         function d_esti = SCL_decoder(obj, llr, L)
-            %LLR-based SCL deocoder, a single function, no other sub-functions.
-            %Frequently calling sub-functions will derease the efficiency of MATLAB
-            %codes.
-            %const
+            % LLR-based SCL. Each active path has two possible input bits.
+            validateattributes(L, {'numeric'}, {'scalar','integer','positive','finite'});
             N = obj.code_length;
             K = obj.information_length;
             g = obj.gen;
             obj.llr = llr;
             frozen_bits = ones(1, N);
             frozen_bits(obj.rate_profiling) = 0;
-            %memory declared
-            %If you can understand lazy copy and you just start learning polar codes
-            %for just fews days, you are very clever,
-            P = zeros(N - 1, L); %Channel llr is public-used, so N - 1 is enough.
-            C = zeros(N - 1, 2 * L); %I do not esitimate (x1, x2, ... , xN), so N - 1 is enough.
-            d = zeros(K, L); %unfrozen bits that polar codes carry, including crc bits.
+            % Channel LLRs are shared. Each slot keeps its own internal
+            % LLRs, two partial-sum columns and decoded input bits.
+            P = zeros(N - 1, L);
+            C = zeros(N - 1, 2 * L);
+            d = zeros(K + obj.crc_length, L);
             PM = zeros(L, 1); %Path metrics
-            activepath = zeros(L, 1); %Indicate if the path is active. '1'→active; '0' otherwise.
-            cnt_u = 1; %information bit counter
-            %initialize
-            activepath(1) = 1;
-            %decoding starts
-            %default: in the case of path clone, the origianl path always corresponds to bit 0, while the new path bit 1.
+            activepath = false(L, 1);
+            activepath(1) = true;
+            cnt_u = 1; % next unfrozen bit
             curr_state = zeros(obj.conv_depth-1, L);
             curr_state_temp = zeros(obj.conv_depth-1, L);
             u_left = zeros(1, L);
@@ -208,7 +202,7 @@ classdef paccode
                     P(:, l_index) = update_P(obj, phi, P(:, l_index), C(:, 2*l_index-1:2*l_index));
                 end
                 if frozen_bits(phi + 1) == 0 %if now we decode an unfrozen bit
-                    PM_pair = realmax * ones(2, L);
+                    PM_pair = zeros(2, L);
                     for l_index = 1:L
                         if activepath(l_index) == 0
                             continue;
@@ -219,26 +213,22 @@ classdef paccode
                         PM_pair(1, l_index) = calc_PM(PM(l_index), P(1, l_index), u_left(l_index));
                         PM_pair(2, l_index) = calc_PM(PM(l_index), P(1, l_index), u_right(l_index));
                     end
-                    middle = min(2*sum(activepath), L);
-                    PM_sort = sort(PM_pair(:));
-                    PM_cv = PM_sort(middle);
-                    compare = PM_pair <= PM_cv;
-                    kill_index = zeros(L, 1); %to record the index of the path that is killed
-                    kill_cnt = 0; %the total number of killed path
-                    %the above two variables consist of a stack
-                    for i = 1:L
-                        if (compare(1, i) == 0) && (compare(2, i) == 0) %which indicates that this path should be killed
-                            activepath(i) = 0;
-                            kill_cnt = kill_cnt + 1; %push stack
-                            kill_index(kill_cnt) = i;
-                        end
-                    end
-                    for l_index = 1:L
-                        if activepath(l_index) == 0
-                            continue;
-                        end
+                    % Enumerate only active columns of PM_pair, in column order.
+                    % Stable sort breaks ties by parent slot, then input 0 before 1.
+                    parents = find(activepath);
+                    candidates = reshape([2*parents-1, 2*parents].', [], 1);
+                    [~, order] = sort(PM_pair(candidates), 'ascend');
+                    compare = false(2, L);
+                    compare(candidates(order(1:min(L, numel(order))))) = true;
+
+                    % Process only surviving parents. A clone can occupy a later
+                    % slot, but must not be extended again at this bit.
+                    activepath = any(compare, 1).';
+                    free_slots = find(~activepath);
+                    num_free = numel(free_slots);
+                    for l_index = find(activepath).'
                         path_state = compare(1, l_index) * 2 + compare(2, l_index);
-                        switch path_state %path_state can equal to 0, but in this case we do no operation.
+                        switch path_state
                             case 1 % PM of the second row is lower
                                 d(cnt_u, l_index) = 1;
                                 C(:, 2*l_index-1:2*l_index) = update_C(obj, phi, C(:, 2*l_index-1:2*l_index), u_right(l_index));
@@ -248,11 +238,10 @@ classdef paccode
                                 d(cnt_u, l_index) = 0;
                                 C(:, 2*l_index-1:2*l_index) = update_C(obj, phi, C(:, 2*l_index-1:2*l_index), u_left(l_index));
                                 PM(l_index) = PM_pair(1, l_index);
-                            case 3 %
-                                index = kill_index(kill_cnt);
-                                kill_cnt = kill_cnt - 1; %pop stack
-                                activepath(index) = 1;
-                                %lazy copy
+                            case 3 % keep both children, placing bit 1 in a free slot
+                                index = free_slots(num_free);
+                                num_free = num_free - 1;
+                                activepath(index) = true;
                                 C(:, 2*index-1:2*index) = C(:, 2*l_index-1:2*l_index);
                                 P(:, index) = P(:, l_index);
                                 d(:, index) = d(:, l_index);
@@ -280,28 +269,20 @@ classdef paccode
 
 
             end
-            %path selection.
-            activepath = logical(activepath);
-            PM_active = PM(activepath);
-            d_active = d(:, activepath);
-            [~, path_ordered] = sort(PM_active);
-            if (obj.crc_length > 0)
-                for l_index = 1:length(PM_active)
-                    path_num = path_ordered(l_index);
-                    info_with_crc = d(:, path_num);
-                    err = sum(mod(obj.H_crc*info_with_crc, 2));
-                    if err == 0
-                        d_esti = d_active(1:end-obj.crc_length, path_num);
-                        break;
-                    else
-                        if l_index == length(PM_active)
-                            d_esti = d_active(1:end-obj.crc_length, path_ordered(1));
-                        end
+            % Use the original slot numbers for both CRC checks and output.
+            slots = find(activepath);
+            [~, order] = sort(PM(slots), 'ascend');
+            ranked = slots(order);
+            best = ranked(1);
+            if obj.crc_length > 0
+                for slot = ranked.'
+                    if ~any(mod(obj.H_crc * d(:, slot), 2))
+                        best = slot;
+                        break
                     end
                 end
-            else
-                d_esti = d_active(1:end-obj.crc_length, path_ordered(1));
             end
+            d_esti = d(1:K, best);
         end
 
         function [d_esti] = Fano_decoder(obj, llr, pe, Delta)

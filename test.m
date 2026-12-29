@@ -1,37 +1,22 @@
-% g = [1,0,1,1,0,1,1]
-% generate_CS([6,7,8,11,12,13,14,15,16],4)
-
-clear
-addpath(genpath('Codes/'))
-
+% Short, reproducible Fano example with RM-Polar construction.
+addpath(genpath(fullfile(fileparts(mfilename('fullpath')), 'Codes')));
+stream = RandStream('mt19937ar', 'Seed', 2023);
 N = 128;
 k = 64;
-g = [1, 0, 1, 1, 0, 1, 1]; %c=[c_0,c_1,...,c_m]
-snr_dB = 1.5;
+g = [1 0 1 1 0 1 1];
 pac = paccode(N, k, g, 0, 'RM-Polar', 3);
-
-Pe = pac.get_PE_GA(4);
-sigma = 1 / sqrt(2*pac.R) * 10^(-snr_dB / 20);
-
-%
-% u=[0;1;1;0];
-% llr = [-6.24841359764031	1.32876011828409	-1.42233129484890	4.05711149046604	-3.63127705148068	2.81019082828330	1.54540323409445	-3.36647459351069]';
-% [d]= pac.My_Fano_decoder(llr,Pe,1);
-
-error = 0;
-for i = 1:5000
-    u = double(rand(k, 1) > 0.5);
+pe = pac.get_PE_GA(4);
+snr_dB = 1.5;
+sigma = 10^(-snr_dB/20) / sqrt(2 * pac.rate);
+frames = 8;
+frame_errors = 0;
+for i = 1:frames
+    u = randi(stream, [0 1], k, 1);
     x = pac.encode(u);
-    bpsk = 1 - 2 * x;
-    noise = randn(N, 1);
-    y = bpsk + sigma * noise;
-    llr = 2 / sigma^2 * y;
-    [d] = pac.My_Fano_decoder(llr, Pe, 1);
-    i
-    if (sum(sum(u ~= d)) > 0)
-        error = error + 1;
-        error
-    end
+    y = 1 - 2*x + sigma * randn(stream, N, 1);
+    llr = 2*y / sigma^2;
+    d = pac.Fano_decoder(llr, pe, 1);
+    frame_errors = frame_errors + ~isequal(u, d(:));
 end
-
-error / i
+fprintf('Fano, N=%d K=%d, %.1f dB: %d frame errors in %d frames.\n', ...
+    N, k, snr_dB, frame_errors, frames);

@@ -3,6 +3,7 @@ test.asv
 *.asv
 *.mat
 draw.m
+/simulation.local.json
 
 # MATLAB and editor temporary files
 *.m~
